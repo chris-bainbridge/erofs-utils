@@ -48,6 +48,7 @@ struct z_erofs_compress_ictx {		/* inode context */
 	bool fix_dedupedfrag;
 	bool fragemitted;
 	bool dedupe;
+	bool dedupe_algofmt2_used;
 	bool data_unaligned;
 
 	/* fields for write indexes */
@@ -340,12 +341,27 @@ static int z_erofs_compress_dedupe(struct z_erofs_compress_sctx *ctx)
 			.end = ctx->queue + ctx->tail,
 			.cur = ctx->queue + ctx->head,
 		};
+		bool need_algofmt2;
 		int delta;
 
 		if (z_erofs_dedupe_match(&dctx))
 			break;
 
 		DBG_BUGON(dctx.e.inlined);
+		/*
+		 * Reused extents in another on-disk format (e.g. Zstd data
+		 * deduped into an LZ4/LZ4HC inode; LZ4 and LZ4HC share an
+		 * on-disk id) are emitted as HEAD2, which is decoded with
+		 * z_algorithmtype[1].  An inode can describe only two formats,
+		 * so decline any match needing a third one and compress the
+		 * data normally instead.
+		 */
+		need_algofmt2 = !dctx.e.raw &&
+			dctx.e.algofmt != inode->z_algorithmtype[0];
+		if (need_algofmt2 && ctx->ictx->dedupe_algofmt2_used &&
+		    inode->z_algorithmtype[1] != dctx.e.algofmt)
+			break;
+
 		delta = ctx->queue + ctx->head - dctx.cur;
 		/*
 		 * For big pcluster dedupe, leave two indices at least to store
@@ -378,6 +394,10 @@ static int z_erofs_compress_dedupe(struct z_erofs_compress_sctx *ctx)
 				break;
 			ei->e.partial = true;
 			ei->e.length -= delta;
+		}
+		if (need_algofmt2) {
+			inode->z_algorithmtype[1] = dctx.e.algofmt;
+			ctx->ictx->dedupe_algofmt2_used = true;
 		}
 		ctx->ictx->dedupe = true;
 		erofs_sb_set_dedupe(sbi);
@@ -1174,11 +1194,16 @@ static int z_erofs_prepare_layout(struct erofs_inode *inode,
 		inode->datalayout = EROFS_INODE_COMPRESSED_FULL;
 	}
 
-	if (erofs_sb_has_big_pcluster(sbi)) {
-		inode->z_advise |= Z_EROFS_ADVISE_BIG_PCLUSTER_1;
-		if (inode->datalayout == EROFS_INODE_COMPRESSED_COMPACT)
-			inode->z_advise |= Z_EROFS_ADVISE_BIG_PCLUSTER_2;
-	}
+	/*
+	 * Full indexes always carry CBLKCNT for multi-lcluster extents once
+	 * BIG_PCLUSTER_1 is set, regardless of the lcluster type.  Advertise
+	 * BIG_PCLUSTER_2 as well so that HEAD2 extents (e.g. deduped from an
+	 * inode using another algorithm and pcluster size) are not mistaken
+	 * for one-block pclusters.
+	 */
+	if (erofs_sb_has_big_pcluster(sbi))
+		inode->z_advise |= Z_EROFS_ADVISE_BIG_PCLUSTER_1 |
+			Z_EROFS_ADVISE_BIG_PCLUSTER_2;
 
 	metasz = EROFS_FULL_INDEXES_SZ(inode);
 
@@ -2076,6 +2101,7 @@ void *erofs_prepare_compressed_file(struct erofs_importer *im,
 	ictx->fix_dedupedfrag = false;
 	ictx->fragemitted = false;
 	ictx->dedupe = false;
+	ictx->dedupe_algofmt2_used = false;
 	return ictx;
 err_out:
 	free(ictx);
