@@ -651,7 +651,17 @@ retry_aligned:
 
 	/* check if there is enough gain to keep the compressed data */
 	if (ret < 0 || ret * h->compress_threshold / 100 >= e->length) {
-		if (may_inline && len < blksz) {
+		/*
+		 * Interlaced uncompressed pclusters are block-aligned and
+		 * rotated by the logical cluster offset on disk, while
+		 * inline tail-packing data is always contiguous, so the
+		 * interlaced layout cannot describe inline tails (the
+		 * kernel decodes inline data in the shifted layout
+		 * regardless).  Write such tails out as normal
+		 * uncompressed extents instead.
+		 */
+		if (may_inline && len < blksz &&
+		    !(inode->z_advise & Z_EROFS_ADVISE_INTERLACED_PCLUSTER)) {
 			ret = z_erofs_fill_inline_data(inode,
 					ctx->queue + ctx->head, len, true);
 			if (ret < 0)
